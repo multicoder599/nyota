@@ -1,7 +1,6 @@
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
-const path = require('path');
 const axios = require('axios');
 
 dotenv.config();
@@ -9,16 +8,48 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3050;
 
-// ==================== MIDDLEWARE ====================
-app.use(cors());
+// ==================== CORS CONFIG ====================
+const ALLOWED_ORIGINS = [
+    'https://nyotafund.click',
+    'https://www.nyotafund.click',
+    'https://nyotafund.pages.dev',
+    'http://localhost:3000',
+    'http://localhost:5500',
+    'http://127.0.0.1:5500'
+];
+
+const corsOptions = {
+    origin: function (origin, callback) {
+        if (!origin) return callback(null, true);
+        if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+        console.warn('Blocked by CORS:', origin);
+        return callback(new Error('Not allowed by CORS'));
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
 
 // ==================== CONFIG ====================
 const MEGAPAY_API_KEY = process.env.MEGAPAY_API_KEY || '';
 const MEGAPAY_EMAIL = process.env.MEGAPAY_EMAIL || '';
-const APP_URL = process.env.APP_URL || 'https://nyotafund.click';
 const CALLBACK_URL = process.env.CALLBACK_URL || 'https://nyotafund.click/api/megapay/webhook';
+
+// ==================== IN-MEMORY TRANSACTION STORE ====================
+const transactions = new Map();
+
+// Clean up old transactions every 10 minutes
+setInterval(() => {
+    const now = Date.now();
+    for (const [ref, tx] of transactions) {
+        if (now - tx.createdAt > 1000 * 60 * 30) { // 30 min expiry
+            transactions.delete(ref);
+        }
+    }
+}, 1000 * 60 * 10);
 
 // ==================== HELPERS ====================
 function normalizePhone(raw) {
@@ -74,6 +105,17 @@ app.post('/api/payment/initiate', async (req, res) => {
 
         console.log("📥 MegaPay STK Response:", mpResponse.data);
 
+        // Store transaction as pending
+        transactions.set(ref, {
+            ref,
+            amount,
+            phone: formattedPhone,
+            status: 'pending',
+            description: description || "NYOTA Fund Payment",
+            createdAt: Date.now(),
+            megapayResponse: mpResponse.data
+        });
+
         res.status(200).json({
             success: true,
             message: "STK Push Sent! Check your phone.",
@@ -92,6 +134,27 @@ app.post('/api/payment/initiate', async (req, res) => {
 });
 
 // ==========================================
+// CHECK PAYMENT STATUS (for frontend polling)
+// ==========================================
+app.get('/api/payment/status/:reference', (req, res) => {
+    const ref = req.params.reference;
+    const tx = transactions.get(ref);
+
+    if (!tx) {
+        return res.status(404).json({ success: false, status: 'not_found', message: 'Transaction not found' });
+    }
+
+    res.json({
+        success: true,
+        status: tx.status,
+        reference: tx.ref,
+        amount: tx.amount,
+        receipt: tx.receipt || null,
+        message: tx.status === 'success' ? 'Payment confirmed' : 'Awaiting confirmation'
+    });
+});
+
+// ==========================================
 // MEGAPAY WEBHOOK
 // ==========================================
 app.post('/api/megapay/webhook', async (req, res) => {
@@ -101,7 +164,6 @@ app.post('/api/megapay/webhook', async (req, res) => {
     console.log("🔔 MegaPay Webhook received:", JSON.stringify(data));
 
     try {
-        // Extract response code from various possible field names
         var responseCode = data.ResponseCode;
         if (responseCode === undefined) responseCode = data.ResultCode;
         if (responseCode === undefined) responseCode = data.responseCode;
@@ -112,6 +174,11 @@ app.post('/api/megapay/webhook', async (req, res) => {
 
         if (!isSuccess) {
             console.log("⛔ Payment not successful. Code:", responseCode);
+            // Try to mark transaction as failed if we can find it
+            const ref = data.reference || data.CheckoutRequestID;
+            if (ref && transactions.has(ref)) {
+                transactions.get(ref).status = 'failed';
+            }
             return;
         }
 
@@ -133,28 +200,37 @@ app.post('/api/megapay/webhook', async (req, res) => {
         var phone0 = rawPhone.startsWith('254') ? '0' + rawPhone.substring(3) : rawPhone;
         var phone254 = rawPhone.startsWith('0') ? '254' + rawPhone.substring(1) : rawPhone;
 
-        console.log("✅ Payment confirmed:", { receipt, amount, phone: phone0 });
+        // Find transaction by reference or CheckoutRequestID
+        const ref = data.reference || data.CheckoutRequestID;
+        let tx = transactions.get(ref);
 
-        // TODO: Add your DB logic here (User.findOne, Transaction.create, etc.)
-        // Example:
-        // const user = await User.findOne({ $or: [{ phone: phone0 }, { phone: phone254 }] });
-        // if (!user) { console.error("User not found:", phone0); return; }
-        // user.balance += amount;
-        // await user.save();
+        if (!tx) {
+            // Fallback: try to find by CheckoutRequestID stored in megapayResponse
+            for (const [key, val] of transactions) {
+                if (val.megapayResponse && val.megapayResponse.CheckoutRequestID === data.CheckoutRequestID) {
+                    tx = val;
+                    break;
+                }
+            }
+        }
+
+        if (tx) {
+            tx.status = 'success';
+            tx.receipt = receipt;
+            tx.paidAt = Date.now();
+            console.log("✅ Transaction marked success:", ref, "Receipt:", receipt);
+        } else {
+            console.log("⚠️ Transaction not found in memory for ref:", ref);
+        }
 
     } catch (err) {
         console.error("❌ Webhook Error:", err);
     }
 });
 
-// Serve frontend (SPA fallback)
-app.get('*', (req, res) => {
-    res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
-
 // ==================== START ====================
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n🚀 NYOTA Fund Backend running on port ${PORT}`);
     console.log(`💳 MegaPay Webhook: ${CALLBACK_URL}`);
-    console.log(`🔗 API Base: ${APP_URL}/api\n`);
+    console.log(`🌐 CORS allowed for: ${ALLOWED_ORIGINS.join(', ')}\n`);
 });
