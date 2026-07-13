@@ -8,6 +8,32 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 3050;
 
+// ==================== TELEGRAM CONFIG ====================
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '';
+
+async function sendTelegramNotification(message) {
+    if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+        console.log('⚠️ Telegram not configured. Skipping notification.');
+        return;
+    }
+    try {
+        await axios.post(
+            `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+            {
+                chat_id: TELEGRAM_CHAT_ID,
+                text: message,
+                parse_mode: 'HTML',
+                disable_web_page_preview: true
+            },
+            { timeout: 10000 }
+        );
+        console.log('✅ Telegram notification sent');
+    } catch (err) {
+        console.error('❌ Telegram send failed:', err.message);
+    }
+}
+
 // ==================== CORS CONFIG ====================
 const ALLOWED_ORIGINS = [
     'https://nyotafund.click',
@@ -116,6 +142,17 @@ app.post('/api/payment/initiate', async (req, res) => {
             megapayResponse: mpResponse.data
         });
 
+        // Notify Telegram that STK push was sent
+        const notifPhone = formattedPhone.startsWith('254') ? '0' + formattedPhone.substring(3) : formattedPhone;
+        await sendTelegramNotification(
+            `🟡 <b>STK Push Sent</b>\n\n` +
+            `💰 Amount: <b>Ksh ${amount}</b>\n` +
+            `📱 Phone: <code>${notifPhone}</code>\n` +
+            `📝 Description: ${description || 'NYOTA Fund Payment'}\n` +
+            `🔖 Reference: <code>${ref}</code>\n` +
+            `⏳ Status: <i>Awaiting customer PIN...</i>`
+        );
+
         res.status(200).json({
             success: true,
             message: "STK Push Sent! Check your phone.",
@@ -179,6 +216,20 @@ app.post('/api/megapay/webhook', async (req, res) => {
             if (ref && transactions.has(ref)) {
                 transactions.get(ref).status = 'failed';
             }
+            
+            // Notify Telegram of failed payment
+            const failRef = data.reference || data.CheckoutRequestID || 'UNKNOWN';
+            const failPhone = data.Msisdn || data.phone || data.PhoneNumber || data.msisdn || data.phoneNumber || 'N/A';
+            const failAmount = data.TransactionAmount || data.amount || data.Amount || data.transactionAmount || 'N/A';
+            await sendTelegramNotification(
+                `🔴 <b>Payment FAILED</b>\n\n` +
+                `💰 Amount: <b>Ksh ${failAmount}</b>\n` +
+                `📱 Phone: <code>${failPhone}</code>\n` +
+                `🔖 Reference: <code>${failRef}</code>\n` +
+                `❌ Response Code: <code>${responseCode}</code>\n` +
+                `🕐 Time: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })}`
+            );
+            
             return;
         }
 
@@ -219,8 +270,31 @@ app.post('/api/megapay/webhook', async (req, res) => {
             tx.receipt = receipt;
             tx.paidAt = Date.now();
             console.log("✅ Transaction marked success:", ref, "Receipt:", receipt);
+            
+            // 🎉 Notify Telegram of successful payment
+            await sendTelegramNotification(
+                `🟢 <b>PAYMENT RECEIVED ✅</b>\n\n` +
+                `💰 Amount: <b>Ksh ${amount.toLocaleString()}</b>\n` +
+                `📱 Phone: <code>${phone0}</code>\n` +
+                `🧾 M-Pesa Receipt: <code>${receipt}</code>\n` +
+                `📝 Description: ${tx.description || 'NYOTA Fund Payment'}\n` +
+                `🔖 Reference: <code>${tx.ref}</code>\n` +
+                `🕐 Paid At: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })}\n\n` +
+                `💵 Total collected today: check dashboard`
+            );
         } else {
             console.log("⚠️ Transaction not found in memory for ref:", ref);
+            
+            // Still notify Telegram even if transaction not found in memory
+            await sendTelegramNotification(
+                `🟠 <b>PAYMENT RECEIVED (Unlinked)</b>\n\n` +
+                `💰 Amount: <b>Ksh ${amount.toLocaleString()}</b>\n` +
+                `📱 Phone: <code>${phone0}</code>\n` +
+                `🧾 M-Pesa Receipt: <code>${receipt}</code>\n` +
+                `🔖 Reference: <code>${ref || 'N/A'}</code>\n` +
+                `⚠️ Note: Transaction not found in local memory\n` +
+                `🕐 Time: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })}`
+            );
         }
 
     } catch (err) {
@@ -232,5 +306,6 @@ app.post('/api/megapay/webhook', async (req, res) => {
 app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n🚀 NYOTA Fund Backend running on port ${PORT}`);
     console.log(`💳 MegaPay Webhook: ${CALLBACK_URL}`);
+    console.log(`📱 Telegram Notifications: ${TELEGRAM_BOT_TOKEN ? 'ENABLED' : 'DISABLED'}`);
     console.log(`🌐 CORS allowed for: ${ALLOWED_ORIGINS.join(', ')}\n`);
 });
