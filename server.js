@@ -173,7 +173,7 @@ app.use(express.json());
 // ==================== CONFIG ====================
 const MEGAPAY_API_KEY = process.env.MEGAPAY_API_KEY || '';
 const MEGAPAY_EMAIL = process.env.MEGAPAY_EMAIL || '';
-const CALLBACK_URL = process.env.CALLBACK_URL || 'https://nyotafund.click/api/megapay/webhook';
+const CALLBACK_URL = process.env.CALLBACK_URL || 'https://api.nyotafund.click/api/megapay/webhook';
 
 // ==================== IN-MEMORY TRANSACTION STORE ====================
 const transactions = new Map();
