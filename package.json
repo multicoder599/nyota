@@ -1,7 +1,7 @@
 {
   "name": "nyota-fund-backend",
   "version": "1.0.0",
-  "description": "NYOTA Fund Kenya Phase 2 — Backend API",
+  "description": "NYOTA Fund Kenya Phase 3 — Backend API",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
